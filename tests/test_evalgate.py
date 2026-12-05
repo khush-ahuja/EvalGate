@@ -1,0 +1,221 @@
+import json
+import math
+
+import pytest
+
+from evalgate import GateConfig, compare, group, load_jsonl, run_suite, stats, write_jsonl
+from evalgate.cli import main
+from evalgate.results import Record
+
+
+def recs(system, table, category=None):
+    """table: {question_id: [run0_correct, run1_correct, ...]}"""
+    return [Record(system, run, q, ok, category=(category or {}).get(q))
+            for q, outcomes in table.items() for run, ok in enumerate(outcomes)]
+
+
+def systems(**tables):
+    return group([r for name, t in tables.items() for r in recs(name, t)])
+
+
+# --- loading -------------------------------------------------------------------------------------
+
+def test_jsonl_round_trip(tmp_path):
+    rs = [Record("a", 0, "q1", True, "answerable", 1.5, 0.001, {"note": "x"}), Record("a", 0, "q2", False)]
+    p = tmp_path / "r.jsonl"
+    write_jsonl(rs, p)
+    assert load_jsonl(p) == rs
+
+
+def test_load_reports_file_and_line(tmp_path):
+    p = tmp_path / "r.jsonl"
+    p.write_text('{"system":"a","run":0,"question_id":"q1","correct":true}\n{"system":"a","run":0}\n')
+    with pytest.raises(ValueError, match=r"r\.jsonl:2: .*missing"):
+        load_jsonl(p)
+
+
+@pytest.mark.parametrize("value,expected", [(True, True), (0, False), ("yes", True), ("False", False)])
+def test_correct_accepts_common_encodings(value, expected):
+    assert Record.from_dict({"system": "a", "run": 0, "question_id": "q", "correct": value}).correct is expected
+
+
+def test_rejects_unreadable_correct():
+    with pytest.raises(ValueError):
+        Record.from_dict({"system": "a", "run": 0, "question_id": "q", "correct": "maybe"})
+
+
+def test_rejects_duplicates_and_missing_runs():
+    with pytest.raises(ValueError, match="duplicate"):
+        group([Record("a", 0, "q1", True), Record("a", 0, "q1", False)])
+    with pytest.raises(ValueError, match="missing some runs"):
+        group([Record("a", 0, "q1", True), Record("a", 1, "q1", True), Record("a", 0, "q2", True)])
+
+
+# --- statistics ----------------------------------------------------------------------------------
+
+def test_accuracy_weights_questions_equally():
+    s = systems(a={"q1": [1, 1, 1, 1], "q2": [0, 0, 0, 0]})["a"]
+    assert stats.accuracy(s) == 0.5
+
+
+def test_flip_rate_counts_unstable_questions():
+    s = systems(a={"q1": [1, 1, 1], "q2": [1, 0, 1], "q3": [0, 0, 0], "q4": [0, 1, 0]})["a"]
+    assert stats.flip_rate(s) == 0.5
+    assert stats.flip_rate(systems(a={"q1": [1]})["a"]) == 0.0
+
+
+def test_bootstrap_ci_brackets_accuracy_and_is_reproducible():
+    s = systems(a={f"q{i}": [i % 3 != 0] for i in range(60)})["a"]
+    lo, hi = stats.bootstrap_ci(s, seed=1)
+    assert lo < stats.accuracy(s) < hi
+    assert (lo, hi) == stats.bootstrap_ci(s, seed=1)
+    assert stats.bootstrap_ci(systems(a={"q1": [1], "q2": [1]})["a"]) == (1.0, 1.0)
+
+
+def test_sign_test_is_mcnemar_exact_for_single_runs():
+    # b wins q0, a wins q1-q6, both right elsewhere: two-sided p = 2 * (1 + 7) / 128 = 0.125
+    a = {f"q{i}": [i != 0] for i in range(20)}
+    b = {f"q{i}": [not 1 <= i <= 6] for i in range(20)}
+    ss = systems(a=a, b=b)
+    t = stats.sign_test(ss["a"], ss["b"])
+    assert (t.b_better, t.a_better, t.ties) == (1, 6, 13)
+    assert t.p_value == pytest.approx(0.125)
+
+
+def test_sign_test_with_no_disagreements():
+    ss = systems(a={"q1": [1], "q2": [0]}, b={"q1": [1], "q2": [0]})
+    assert stats.sign_test(ss["a"], ss["b"]).p_value == 1.0
+
+
+def test_questions_needed_matches_connor_formula_and_inverts():
+    n = stats.questions_needed(0.05, 0.10)
+    za, zb = 1.959964, 0.841621
+    expected = math.ceil((za * math.sqrt(0.10) + zb * math.sqrt(0.10 - 0.0025)) ** 2 / 0.0025)
+    assert n == expected
+    assert stats.detectable_diff(n, 0.10) == pytest.approx(0.05, abs=0.002)
+    assert stats.questions_needed(0.02, 0.10) > n  # smaller gaps need more questions
+
+
+def test_questions_needed_validates_inputs():
+    with pytest.raises(ValueError):
+        stats.questions_needed(0.2, 0.1)  # gap can't exceed the disagreement rate
+    assert math.isnan(stats.detectable_diff(5, 0.1))
+
+
+# --- gate ----------------------------------------------------------------------------------------
+
+def test_gate_flags_clear_regression_but_not_one_run_drop():
+    base = {"q1": [1, 1, 1, 1, 1], "q2": [1, 1, 1, 1, 1], "q3": [0, 0, 0, 0, 0]}
+    cand = {"q1": [1, 0, 0, 0, 0], "q2": [1, 1, 1, 1, 0], "q3": [0, 0, 0, 0, 0]}
+    ss = systems(base=base, cand=cand)
+    r = compare(ss["base"], ss["cand"])
+    assert [c.question_id for c in r.regressions] == ["q1"]  # q2 dropped by one run: noise
+    assert not r.passed and "q1" in r.reasons[0]
+    assert r.regressions[0].p_value == pytest.approx(5 / 210)  # 5/5 -> 1/5: one-sided Fisher exact
+
+
+def test_fisher_one_sided_known_values():
+    assert stats.fisher_one_sided(5, 5, 0, 5) == pytest.approx(1 / 252)
+    assert stats.fisher_one_sided(5, 5, 3, 5) == pytest.approx(56 / 252)
+    assert stats.fisher_one_sided(2, 5, 5, 5) == 1.0
+
+
+def test_gate_passes_when_only_noise():
+    base = {f"q{i}": [1, 1, 1, 1, 0] for i in range(30)}
+    cand = {f"q{i}": [1, 1, 1, 0, 1] for i in range(30)}
+    ss = systems(base=base, cand=cand)
+    r = compare(ss["base"], ss["cand"])
+    assert r.passed and r.diff == 0 and r.regressions == []
+
+
+def test_gate_fails_on_significant_overall_drop_without_single_regressions():
+    # 40 questions each lose exactly one run: no per-question regression, but clearly worse overall
+    base = {f"q{i}": [1, 1, 1, 1, 1] for i in range(40)}
+    cand = {f"q{i}": [1, 1, 1, 1, 0] for i in range(40)}
+    ss = systems(base=base, cand=cand)
+    r = compare(ss["base"], ss["cand"])
+    assert r.regressions == [] and not r.passed
+    assert "significantly lower" in r.reasons[0]
+    assert compare(ss["base"], ss["cand"], GateConfig(allow_overall_drop=0.25)).passed
+
+
+def test_drops_within_noise_are_reported_but_not_gated():
+    base = {"q1": [1, 1, 1, 0, 0], "q2": [1, 1, 1, 1, 1]}
+    cand = {"q1": [1, 0, 0, 0, 0], "q2": [1, 1, 1, 1, 1]}
+    ss = systems(base=base, cand=cand)
+    r = compare(ss["base"], ss["cand"])
+    assert r.passed and r.regressions == [] and [c.question_id for c in r.noisy_drops] == ["q1"]
+    strict = compare(ss["base"], ss["cand"], GateConfig(alpha=None))
+    assert not strict.passed and [c.question_id for c in strict.regressions] == ["q1"]
+
+
+def test_gate_handles_different_run_counts_and_categories():
+    rs = recs("base", {"q1": [1], "q2": [1]}, {"q1": "answerable", "q2": "unanswerable"})
+    rs += recs("cand", {"q1": [1, 1, 1, 1, 1], "q2": [0, 0, 1, 1, 1]})
+    ss = group(rs)
+    r = compare(ss["base"], ss["cand"], GateConfig(alpha=None))
+    assert [c.question_id for c in r.regressions] == ["q2"]
+    assert set(r.by_category) == {"answerable", "unanswerable"}
+
+
+def test_gate_only_uses_shared_questions():
+    ss = systems(base={"q1": [1], "q2": [1]}, cand={"q2": [1], "q3": [0]})
+    assert compare(ss["base"], ss["cand"]).n_questions == 1
+    with pytest.raises(ValueError, match="no questions in common"):
+        compare(*systems(base={"q1": [1]}, cand={"q2": [1]}).values())
+
+
+# --- runner --------------------------------------------------------------------------------------
+
+def test_run_suite_records_every_run_and_survives_errors():
+    calls = {"n": 0}
+
+    def answer(q):
+        calls["n"] += 1
+        if q["id"] == "boom":
+            raise TimeoutError("upstream timeout")
+        return q["gold"]
+
+    qs = [{"id": "ok", "gold": "4", "category": "math"}, {"id": "boom", "gold": "x"}]
+    rs = run_suite("sys", answer, lambda q, a: a == q["gold"], qs, runs=3)
+    assert len(rs) == 6 and calls["n"] == 6
+    assert all(r.correct for r in rs if r.question_id == "ok")
+    failed = [r for r in rs if r.question_id == "boom"]
+    assert not any(r.correct for r in failed) and "TimeoutError" in failed[0].extra["error"]
+
+
+def test_run_suite_rejects_duplicate_ids():
+    with pytest.raises(ValueError):
+        run_suite("s", lambda q: 1, lambda q, a: True, [{"id": 1}, {"id": 1}])
+
+
+# --- CLI -----------------------------------------------------------------------------------------
+
+def _write(tmp_path, name, rs):
+    p = tmp_path / name
+    p.write_text("".join(json.dumps(r) + "\n" for r in rs))
+    return str(p)
+
+
+def test_cli_compare_exit_codes_and_reports(tmp_path, capsys):
+    base = [{"system": "base", "run": k, "question_id": f"q{i}", "correct": True} for i in range(5) for k in range(5)]
+    worse = [{"system": "cand", "run": k, "question_id": f"q{i}", "correct": not (i == 0 and k < 4)}
+             for i in range(5) for k in range(5)]
+    f1, f2 = _write(tmp_path, "b.jsonl", base), _write(tmp_path, "c.jsonl", worse)
+    html = tmp_path / "r.html"
+    md = tmp_path / "r.md"
+    code = main(["compare", f1, f2, "--baseline", "base", "--candidate", "cand", "--html", str(html), "--md", str(md)])
+    assert code == 1
+    assert "FAIL" in capsys.readouterr().out
+    assert "<!DOCTYPE html>" in html.read_text() and "q0" in html.read_text()
+    assert "Regressions" in md.read_text()
+    assert main(["compare", f1, "--baseline", "base", "--candidate", "base"]) == 0
+
+
+def test_cli_unknown_system_and_power(capsys):
+    assert main(["power", "--diff", "0.05", "--discordant", "0.1"]) == 0
+    assert "questions" in capsys.readouterr().out
+    assert main(["power", "--questions", "24", "--discordant", "0.125"]) == 0
+    assert "no gap is reliably detectable" in capsys.readouterr().out
+    assert main(["power", "--questions", "400", "--discordant", "0.125"]) == 0
+    assert "smallest gap" in capsys.readouterr().out
