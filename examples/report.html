@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EvalGate: regressed vs baseline</title><style>
+body{font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;max-width:880px;margin:40px auto;padding:0 20px;
+color:#1d1d1f;background:#fbfbfa}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:32px 0 8px}
+.meta{color:#6b6b6b;margin-bottom:24px}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:13px;margin-left:8px}
+.pass{background:#e3f4e8;color:#17663a}.fail{background:#fbe5e3;color:#a1261b}
+table{border-collapse:collapse;width:100%;margin:8px 0}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #e6e6e3;font-variant-numeric:tabular-nums}
+th{font-weight:600;color:#555;font-size:13px}
+.bar{position:relative;height:22px;background:#f0f0ed;border-radius:4px;margin:6px 0 2px}
+.ci{position:absolute;top:0;bottom:0;border-radius:4px;opacity:.35}
+.pt{position:absolute;top:-3px;width:3px;height:28px;border-radius:2px}
+.b{background:#7a7a7a}.c{background:#2f5bd3}
+.note{color:#6b6b6b;font-size:13px}
+ul{padding-left:20px}
+</style></head><body>
+<h1>regressed vs baseline<span class="badge fail">FAIL</span></h1>
+<div class="meta">60 questions · baseline 5 run(s) ·
+candidate 5 run(s)</div>
+<table><tr><th>System</th><th>Accuracy</th><th>95% CI</th><th>Flip rate</th></tr><tr><td><b>baseline</b> <span class='note'>baseline</span><div class="bar"><div class="ci b" style="left:72.0%;width:17.7%"></div><div class="pt b" style="left:calc(81.0% - 1px)"></div></div></td><td>81.0%</td><td>72.0% - 89.7%</td><td>13.3%</td></tr><tr><td><b>regressed</b> <span class='note'>candidate</span><div class="bar"><div class="ci c" style="left:67.0%;width:19.7%"></div><div class="pt c" style="left:calc(77.0% - 1px)"></div></div></td><td>77.0%</td><td>67.0% - 86.7%</td><td>15.0%</td></tr></table>
+<p class="note">Bars show accuracy (line) and its 95% bootstrap interval (shaded), resampling questions.
+Flip rate is the share of questions whose verdict changes between runs.</p>
+<h2>Difference</h2>
+<p><b>-4.0%</b> (95% CI -10.0% to +0.7%). Candidate better on 4,
+worse on 6, tied on 50 questions; sign test p = 0.754.</p>
+<p class="note">With 60 questions, gaps smaller than about 14.5% can't be told apart
+from noise (paired test, 80% power).</p>
+<h2>Why it failed</h2><ul><li>3 question(s) fail 2+ more run(s), beyond run-to-run noise: q01, q00, q03</li></ul><h2>By category</h2><table><tr><th>Category</th><th>Questions</th><th>Baseline</th><th>Candidate</th></tr><tr><td>answerable</td><td>48</td><td>78.3%</td><td>75.0%</td></tr><tr><td>unanswerable</td><td>12</td><td>91.7%</td><td>85.0%</td></tr></table><h2>Regressions</h2><table><tr><th>Question</th><th>Category</th><th>Baseline</th><th>Candidate</th></tr><tr><td>q01</td><td>answerable</td><td>5/5</td><td>0/5</td></tr><tr><td>q00</td><td>unanswerable</td><td>5/5</td><td>1/5</td></tr><tr><td>q03</td><td>answerable</td><td>5/5</td><td>1/5</td></tr></table>
+<h2>Drops within run-to-run noise (not gated)</h2><table><tr><th>Question</th><th>Category</th><th>Baseline</th><th>Candidate</th></tr><tr><td>q23</td><td>answerable</td><td>3/5</td><td>1/5</td></tr></table><h2>Improvements</h2><table><tr><th>Question</th><th>Category</th><th>Baseline</th><th>Candidate</th></tr><tr><td>q13</td><td>answerable</td><td>2/5</td><td>4/5</td></tr></table>
+</body></html>
