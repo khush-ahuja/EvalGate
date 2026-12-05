@@ -1,0 +1,120 @@
+"""Command line:
+
+    evalgate compare results/*.jsonl --baseline plain-rag --candidate docpilot --html report.html
+    evalgate summary results/*.jsonl
+    evalgate power --diff 0.04 --discordant 0.10
+    evalgate power --questions 24 --discordant 0.10
+
+`compare` exits with status 1 when the gate fails, so it can block a CI job.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from pathlib import Path
+
+from . import stats
+from .gate import GateConfig, compare
+from .report import html_report, markdown
+from .results import group, load_jsonl
+
+
+def _load(paths: list[str]):
+    records = [r for p in paths for r in load_jsonl(p)]
+    if not records:
+        raise SystemExit("no results found in " + ", ".join(paths))
+    return group(records)
+
+
+def cmd_compare(a) -> int:
+    systems = _load(a.results)
+    for name in (a.baseline, a.candidate):
+        if name not in systems:
+            raise SystemExit(f"system {name!r} not found; have: {', '.join(sorted(systems))}")
+    cfg = GateConfig(min_drop=a.min_drop, allow_overall_drop=a.allow_drop,
+                     alpha=None if a.plain else a.alpha, seed=a.seed)
+    result = compare(systems[a.baseline], systems[a.candidate], cfg)
+    md = markdown(result)
+    print(md)
+    if a.md:
+        Path(a.md).write_text(md, encoding="utf-8")
+    if a.html:
+        Path(a.html).write_text(html_report(result), encoding="utf-8")
+        print(f"\nHTML report: {a.html}")
+    return 0 if result.passed else 1
+
+
+def cmd_summary(a) -> int:
+    systems = _load(a.results)
+    print(f"{'system':<24}{'questions':>10}{'runs':>6}{'accuracy':>10}{'95% CI':>18}{'flip rate':>11}")
+    for name, s in sorted(systems.items()):
+        lo, hi = stats.bootstrap_ci(s, seed=a.seed)
+        print(f"{name:<24}{len(s.questions):>10}{len(s.runs):>6}{stats.accuracy(s):>10.1%}"
+              f"{f'{lo:.1%} - {hi:.1%}':>18}{stats.flip_rate(s):>11.1%}")
+    return 0
+
+
+def cmd_power(a) -> int:
+    if a.questions:
+        d = stats.detectable_diff(a.questions, a.discordant, power=a.power)
+        if math.isnan(d):
+            print(f"With {a.questions} questions and {a.discordant:.0%} disagreement, no gap is reliably detectable.")
+        else:
+            print(f"With {a.questions} questions and {a.discordant:.0%} of questions getting different verdicts, "
+                  f"the smallest gap detectable with {a.power:.0%} power is about {d:.1%}.")
+    else:
+        if a.diff is None:
+            raise SystemExit("give --diff (to get questions needed) or --questions (to get the detectable gap)")
+        n = stats.questions_needed(a.diff, a.discordant, power=a.power)
+        print(f"To detect a {a.diff:.1%} gap when {a.discordant:.0%} of questions get different verdicts, "
+              f"you need about {n} questions ({a.power:.0%} power, alpha 0.05).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="evalgate", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("compare", help="compare two systems and gate on regressions")
+    c.add_argument("results", nargs="+", help="JSONL result files")
+    c.add_argument("--baseline", required=True)
+    c.add_argument("--candidate", required=True)
+    c.add_argument("--min-drop", type=int, default=2,
+                   help="runs a question must newly fail to count as a regression (default 2)")
+    c.add_argument("--allow-drop", type=float, default=0.0,
+                   help="fail only if accuracy is significantly lower by more than this (default 0)")
+    c.add_argument("--alpha", type=float, default=0.05,
+                   help="per-question significance for a drop to count (Fisher exact, default 0.05)")
+    c.add_argument("--plain", action="store_true",
+                   help="gate on every drop of --min-drop runs, with no significance test")
+    c.add_argument("--md", help="write the markdown report here")
+    c.add_argument("--html", help="write the HTML report here")
+    c.add_argument("--seed", type=int, default=0)
+    c.set_defaults(fn=cmd_compare)
+
+    s = sub.add_parser("summary", help="accuracy, confidence interval and flip rate per system")
+    s.add_argument("results", nargs="+")
+    s.add_argument("--seed", type=int, default=0)
+    s.set_defaults(fn=cmd_summary)
+
+    w = sub.add_parser("power", help="how many questions you need, or the smallest gap you can detect")
+    w.add_argument("--diff", type=float, help="accuracy gap to detect, e.g. 0.04")
+    w.add_argument("--questions", type=int, help="questions you have")
+    w.add_argument("--discordant", type=float, required=True,
+                   help="share of questions where the two systems disagree, e.g. 0.10")
+    w.add_argument("--power", type=float, default=0.8)
+    w.set_defaults(fn=cmd_power)
+
+    a = p.parse_args(argv)
+    try:
+        return a.fn(a)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
