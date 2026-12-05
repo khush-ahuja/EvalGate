@@ -1,0 +1,154 @@
+# EvalGate
+
+[![tests](https://github.com/khush-ahuja/EvalGate/actions/workflows/tests.yml/badge.svg)](https://github.com/khush-ahuja/EvalGate/actions/workflows/tests.yml)
+
+**Statistically honest comparisons and CI regression gates for LLM systems.** No dependencies beyond the Python standard library.
+
+Most LLM evals compare two accuracy numbers from one run on a few dozen questions and call the higher one better. That misses two things:
+
+1. **Small eval sets can't see small gaps.** A 4-point difference on 60 questions is usually noise.
+2. **Averages hide breakage.** A change can break specific questions while overall accuracy barely moves.
+
+EvalGate runs each question several times, reports accuracy with confidence intervals, says how big a gap your question set can actually resolve, and fails a CI job only when specific questions get worse beyond run-to-run noise.
+
+## Why I built it
+
+My agentic RAG project, [DocPilot](https://github.com/khush-ahuja/DocPilot), tied plain RAG on a 60-question SQuAD 2.0 benchmark and declined one more trick question (17 of 24 vs 16). Reviewers asked the right questions: was that one question stable across runs, and is 24 questions enough to say anything? EvalGate answers both:
+
+```
+$ evalgate power --questions 24 --discordant 0.125
+With 24 questions and 12% disagreement, no gap is reliably detectable.
+
+$ evalgate power --diff 0.0417 --discordant 0.125
+To detect a 4.2% gap when 12% of questions get different verdicts, you need about 562 questions (80% power, alpha 0.05).
+```
+
+(12.5% is the share of trick questions where the two systems gave different verdicts: 3 of 24.) So that one-question difference was never going to settle with more runs. It needs a much larger question set.
+
+## What it does
+
+| | |
+|---|---|
+| **Accuracy with confidence intervals** | Bootstrap over questions, with runs kept together, so a flaky question can't masquerade as signal |
+| **Paired comparison** | Per-question differences, a paired bootstrap CI on the gap, and an exact sign test (McNemar's test when there's one run) |
+| **Stability** | Flip rate: the share of questions whose verdict changes between runs |
+| **Resolution / sample size** | The smallest gap your question set can detect, or how many questions you need for a given gap (McNemar power, Connor 1987) |
+| **Regression gate** | A question regresses if it fails at least 2 more of N runs **and** the drop is beyond noise (one-sided Fisher exact test, p < 0.05). The gate also fails if overall accuracy is significantly lower. Exit code 1 for CI. |
+| **Reports** | Markdown for CI logs or PR comments, plus a standalone HTML report |
+| **Runner** | Runs any system N times over a question set with your grader. Exceptions count as failures, so one timeout can't crash or skew a long run |
+
+## Does the gate cry wolf? (simulation)
+
+The obvious rule is "a question regressed if it now fails 2 or more extra runs out of 5". On a realistic mix of questions, some of which are flaky, that rule fires all the time even when nothing changed. [`examples/false_alarms.py`](examples/false_alarms.py) simulates 1,000 trials of 60 questions × 5 runs (65% always right, 15% always wrong, 20% flaky at 50–80%) and compares the baseline against an identical copy (any alarm is false) and against a copy with 3 broken questions (an alarm is a correct catch):
+
+| Rule | False alarms (no change) | Catches 3 real regressions |
+|---|---|---|
+| Plain: any question drops 2+ of 5 runs | 83.4% | 100.0% |
+| **EvalGate default:** drop of 2+ **and** Fisher p < 0.05 | **10.4%** | **98.2%** |
+
+These numbers come from a seeded simulation, not from real model outputs. They show how the rules behave, not how any particular model performs. Run the script to reproduce them.
+
+## Example: the regression an average would miss
+
+[`examples/simulate.py`](examples/simulate.py) builds three simulated systems over 60 questions × 5 runs. `same` has identical per-question success probabilities to `baseline`; `regressed` breaks 3 questions that used to always pass.
+
+```
+$ evalgate compare examples/results/*.jsonl --baseline baseline --candidate same
+## EvalGate: same vs baseline - PASS
+Difference: -0.3% (95% CI -4.3% to +3.3%) ...
+
+$ evalgate compare examples/results/*.jsonl --baseline baseline --candidate regressed --html report.html
+## EvalGate: regressed vs baseline - FAIL
+Difference: -4.0% (95% CI -10.0% to +0.7%); candidate better on 4, worse on 6, tied on 50 questions; sign test p = 0.754.
+
+Why it failed
+- 3 question(s) fail 2+ more run(s), beyond run-to-run noise: q01, q00, q03
+
+Regressions                              Drops within run-to-run noise (not gated)
+q01  5/5 -> 0/5                          q23  3/5 -> 1/5
+q00  5/5 -> 1/5
+q03  5/5 -> 1/5
+```
+
+Overall accuracy shows no significant change (the CI includes zero, p = 0.75), so an accuracy-only check would ship this. The per-question gate flags exactly the 3 broken questions and leaves the flaky one alone. The HTML version is in [`examples/report.html`](examples/report.html).
+
+## Quick start
+
+```bash
+pip install git+https://github.com/khush-ahuja/EvalGate
+```
+
+**1. Record results**, one JSON line per system, run and question:
+
+```json
+{"system": "docpilot", "run": 0, "question_id": "q17", "correct": true, "category": "unanswerable"}
+```
+
+Or let EvalGate run your system for you:
+
+```python
+from evalgate import run_suite, write_jsonl
+
+records = run_suite(
+    system="my-rag",
+    answer=lambda q: my_rag.ask(q["question"]),
+    grade=lambda q, answer: my_judge(q, answer),   # exact match, LLM judge, anything returning bool
+    questions=questions,                           # [{"id": "q1", "question": ..., "category": ...}, ...]
+    runs=5,
+)
+write_jsonl(records, "results/my-rag.jsonl")
+```
+
+**2. Compare and gate:**
+
+```bash
+evalgate summary results/*.jsonl
+evalgate compare results/*.jsonl --baseline main --candidate my-branch --html report.html
+```
+
+**3. Plan your eval set:**
+
+```bash
+evalgate power --diff 0.05 --discordant 0.10     # questions needed to detect a 5-point gap
+evalgate power --questions 200 --discordant 0.10 # smallest gap 200 questions can detect
+```
+
+`--discordant` is the share of questions where the two systems give different verdicts. Read it off a pilot run (`compare` prints it as "better on X, worse on Y").
+
+### In CI
+
+```yaml
+- run: python run_eval.py --runs 5 --out results/candidate.jsonl   # your eval script
+- run: evalgate compare results/baseline.jsonl results/candidate.jsonl --baseline main --candidate candidate --md report.md
+```
+
+The second step exits with status 1 when the gate fails, which blocks the merge. Post `report.md` as a PR comment if you like.
+
+## Options
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--min-drop` | 2 | Extra failed runs a question needs before it can count as a regression |
+| `--alpha` | 0.05 | Per-question significance (one-sided Fisher exact) for a drop to count |
+| `--plain` | off | Gate on every drop of `--min-drop` runs, with no significance test |
+| `--allow-drop` | 0 | Fail only if overall accuracy is significantly lower by more than this |
+
+## Design notes
+
+- **Questions are the unit of resampling.** Runs of the same question are correlated, so the bootstrap resamples questions and keeps their runs together. Resampling individual runs would give intervals that are too narrow.
+- **Every question counts equally.** Accuracy is the mean of per-question pass rates, so a question can't gain weight by having more runs.
+- **Systems can have different run counts.** For example, a 1-run baseline against a 5-run candidate. Regressions are measured in candidate runs.
+- **Only shared questions are compared,** so adding new questions to the candidate's set doesn't distort the comparison.
+- **Limits:** per-question tests are not corrected for multiple comparisons. That is a deliberate trade-off: at 5 runs a Bonferroni correction would make regressions undetectable. Expect about 10% false alarms per comparison on a set like the simulated one, and rerun before acting on a single flagged question. The sign test ignores ties, and the power formula assumes independent questions.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest -q        # 26 offline tests
+ruff check .
+```
+
+## License
+
+MIT
