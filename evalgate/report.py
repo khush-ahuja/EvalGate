@@ -12,6 +12,15 @@ def _pct(x: float) -> str:
     return "n/a" if x is None or math.isnan(x) else f"{x:.1%}"
 
 
+def _resolution(r: GateResult) -> str:
+    """How large a gap this comparison could reliably detect (paired test, 80% power)."""
+    if r.detectable is None or math.isnan(r.detectable):
+        return (f"with {r.n_questions} questions and this little disagreement between the systems, "
+                "no gap is reliably detectable, so a tie here says little: add questions to settle it.")
+    gap = _pct(r.detectable)
+    return f"with {r.n_questions} questions, gaps smaller than about {gap} can't be told apart from noise."
+
+
 def _verdict(r: GateResult) -> str:
     return "PASS" if r.passed else "FAIL"
 
@@ -33,8 +42,7 @@ def markdown(r: GateResult) -> str:
         f"candidate better on {r.sign.b_better}, worse on {r.sign.a_better}, tied on {r.sign.ties} questions; "
         f"sign test p = {r.sign.p_value:.3f}.",
         "",
-        f"**Resolution:** with this many questions, gaps smaller than about {_pct(r.detectable)} "
-        "can't be told apart from noise.",
+        f"**Resolution:** {_resolution(r)}",
         "",
     ]
     if len(r.by_category) > 1:
@@ -122,8 +130,7 @@ Flip rate is the share of questions whose verdict changes between runs.</p>
 <h2>Difference</h2>
 <p><b>{r.diff:+.1%}</b> (95% CI {r.diff_ci[0]:+.1%} to {r.diff_ci[1]:+.1%}). Candidate better on {r.sign.b_better},
 worse on {r.sign.a_better}, tied on {r.sign.ties} questions; sign test p = {r.sign.p_value:.3f}.</p>
-<p class="note">With {r.n_questions} questions, gaps smaller than about {_pct(r.detectable)} can't be told apart
-from noise (paired test, 80% power).</p>
+<p class="note">Resolution: {e(_resolution(r))} (Paired test, 80% power.)</p>
 {reasons}{cat_html}{changes('Regressions', r.regressions)}
 {changes('Drops within run-to-run noise (not gated)', r.noisy_drops)}{changes('Improvements', r.improvements)}
 </body></html>
