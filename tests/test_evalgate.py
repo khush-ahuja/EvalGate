@@ -219,3 +219,15 @@ def test_cli_unknown_system_and_power(capsys):
     assert "no gap is reliably detectable" in capsys.readouterr().out
     assert main(["power", "--questions", "400", "--discordant", "0.125"]) == 0
     assert "smallest gap" in capsys.readouterr().out
+
+
+def test_report_explains_when_no_gap_is_detectable():
+    from evalgate.report import html_report, markdown
+
+    tiny = {f"q{i}": [1, 1] for i in range(5)}
+    ss = systems(base=tiny, cand=dict(tiny, q0=[0, 0]))
+    r = compare(ss["base"], ss["cand"])
+    assert math.isnan(r.detectable)
+    assert "n/a" not in markdown(r).split("Resolution:")[1].splitlines()[0]
+    assert "no gap is reliably detectable" in markdown(r)
+    assert "no gap is reliably detectable" in html_report(r)
