@@ -34,6 +34,7 @@ To detect a 4.2% gap when 12% of questions get different verdicts, you need abou
 | **Stability** | Flip rate: the share of questions whose verdict changes between runs |
 | **Resolution / sample size** | The smallest gap your question set can detect, or how many questions you need for a given gap (McNemar power, Connor 1987) |
 | **Regression gate** | A question regresses if it fails at least 2 more of N runs **and** the drop is beyond noise (one-sided Fisher exact test, p < 0.05). The gate also fails if overall accuracy is significantly lower. Exit code 1 for CI. |
+| **Refuses to guess** | If there are too few runs to flag even a question that went from always right to always wrong, the verdict is INCONCLUSIVE, not PASS |
 | **Reports** | Markdown for CI logs or PR comments, plus a standalone HTML report |
 | **Runner** | Runs any system N times over a question set with your grader. Exceptions count as failures, so one timeout can't crash or skew a long run |
 
@@ -47,6 +48,24 @@ The obvious rule is "a question regressed if it now fails 2 or more extra runs o
 | **EvalGate default:** drop of 2+ **and** Fisher p < 0.05 | **10.4%** | **98.2%** |
 
 These numbers come from a seeded simulation, not from real model outputs. They show how the rules behave, not how any particular model performs. Run the script to reproduce them.
+
+## How many runs?
+
+At least 4, and 5 is a good default. With 3 runs, a question that goes from 3/3 to 0/3 has a Fisher p-value of exactly 0.05, so nothing can clear p < 0.05 and the per-question gate cannot fire. Version 0.1.0 reported PASS in that case, which was a bug in what it claimed: the gate had not looked. Since 0.2.0 it reports INCONCLUSIVE and exits with status 3.
+
+More runs is not free either. [`examples/runs_needed.py`](examples/runs_needed.py) repeats the simulation above at different run counts:
+
+| Runs | False alarms | Caught | False alarms with `--fdr` | Caught with `--fdr` |
+|---|---|---|---|---|
+| 3 | 3.3% | 23.4% | 3.3% | 23.4% |
+| 4 | 4.4% | 85.1% | 2.5% | 26.0% |
+| **5** | **11.2%** | **98.2%** | 3.8% | 31.4% |
+| 7 | 15.4% | 100.0% | 3.6% | 71.9% |
+| **10** | 23.7% | 100.0% | **3.6%** | **99.4%** |
+
+- **False alarms go up with more runs.** Every question is its own test at p < 0.05, and with few runs Fisher's test is too coarse to reach its nominal error rate. More runs make it finer, so 60 tests produce more chance hits.
+- **`--fdr` fixes that when there is enough data.** It applies the Benjamini-Hochberg correction across questions. At 10 runs it cuts false alarms from 23.7% to 3.6% and still catches 99.4%. At 5 runs it is a bad trade, because no single question can reach the corrected threshold.
+- **So:** 5 runs with the default, or 10 runs with `--fdr` if a false alarm is expensive. At 3 runs only the overall-accuracy check is working, and it misses three quarters of these breakages.
 
 ## Example: the regression an average would miss
 
@@ -122,7 +141,7 @@ evalgate power --questions 200 --discordant 0.10 # smallest gap 200 questions ca
 - run: evalgate compare results/baseline.jsonl results/candidate.jsonl --baseline main --candidate candidate --md report.md
 ```
 
-The second step exits with status 1 when the gate fails, which blocks the merge. Post `report.md` as a PR comment if you like.
+The second step exits with 0 on PASS, 1 on FAIL and 3 on INCONCLUSIVE, so anything but a real pass blocks the merge. Post `report.md` as a PR comment if you like.
 
 ## Options
 
@@ -131,6 +150,7 @@ The second step exits with status 1 when the gate fails, which blocks the merge.
 | `--min-drop` | 2 | Extra failed runs a question needs before it can count as a regression |
 | `--alpha` | 0.05 | Per-question significance (one-sided Fisher exact) for a drop to count |
 | `--plain` | off | Gate on every drop of `--min-drop` runs, with no significance test |
+| `--fdr` | off | Benjamini-Hochberg correction across questions. Use with 7 or more runs |
 | `--allow-drop` | 0 | Fail only if overall accuracy is significantly lower by more than this |
 
 ## Design notes
@@ -139,13 +159,13 @@ The second step exits with status 1 when the gate fails, which blocks the merge.
 - **Every question counts equally.** Accuracy is the mean of per-question pass rates, so a question can't gain weight by having more runs.
 - **Systems can have different run counts.** For example, a 1-run baseline against a 5-run candidate. Regressions are measured in candidate runs.
 - **Only shared questions are compared,** so adding new questions to the candidate's set doesn't distort the comparison.
-- **Limits:** per-question tests are not corrected for multiple comparisons. That is a deliberate trade-off: at 5 runs a Bonferroni correction would make regressions undetectable. Expect about 10% false alarms per comparison on a set like the simulated one, and rerun before acting on a single flagged question. The sign test ignores ties, and the power formula assumes independent questions.
+- **Limits:** by default, per-question tests are not corrected for multiple comparisons, because at 5 runs a correction would hide real regressions (see the table above). Expect about 10% false alarms per comparison on a set like the simulated one, and rerun before acting on a single flagged question. The sign test ignores ties, and the power formula assumes independent questions.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest -q        # 26 offline tests
+pytest -q        # 34 offline tests
 ruff check .
 ```
 
