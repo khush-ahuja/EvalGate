@@ -3,8 +3,9 @@ import math
 
 import pytest
 
-from evalgate import GateConfig, compare, group, load_jsonl, run_suite, stats, write_jsonl
+from evalgate import GateConfig, compare, group, load_jsonl, min_runs, run_suite, stats, write_jsonl
 from evalgate.cli import main
+from evalgate.report import markdown
 from evalgate.results import Record
 
 
@@ -231,3 +232,46 @@ def test_report_explains_when_no_gap_is_detectable():
     assert "n/a" not in markdown(r).split("Resolution:")[1].splitlines()[0]
     assert "no gap is reliably detectable" in markdown(r)
     assert "no gap is reliably detectable" in html_report(r)
+
+
+def _broken_pair(runs, n=60, broken=3):
+    base = [Record("base", r, f"q{i}", True) for r in range(runs) for i in range(n)]
+    cand = [Record("cand", r, f"q{i}", i >= broken) for r in range(runs) for i in range(n)]
+    return base, cand
+
+
+@pytest.mark.parametrize("runs,verdict", [(1, "INCONCLUSIVE"), (3, "INCONCLUSIVE"), (4, "FAIL"), (5, "FAIL")])
+def test_too_few_runs_is_inconclusive_not_a_pass(runs, verdict):
+    base, cand = _broken_pair(runs)
+    ss = group(base + cand)
+    r = compare(ss["base"], ss["cand"])
+    assert r.verdict == verdict and not r.passed
+    assert ("Too few runs" in markdown(r)) == (verdict == "INCONCLUSIVE")
+
+
+def test_min_runs_depends_on_the_configuration():
+    assert min_runs() == 4
+    assert min_runs(GateConfig(alpha=None)) == 2
+    assert min_runs(GateConfig(alpha=0.01)) == 5
+
+
+def test_cli_exit_code_for_inconclusive(tmp_path):
+    base, cand = _broken_pair(3)
+    path = tmp_path / "r.jsonl"
+    write_jsonl(base + cand, path)
+    html_out = tmp_path / "r.html"
+    assert main(["compare", str(path), "--baseline", "base", "--candidate", "cand", "--html", str(html_out)]) == 3
+    assert "INCONCLUSIVE" in html_out.read_text()
+
+
+def test_fdr_needs_more_runs_and_flags_only_the_broken_questions():
+    assert min_runs(GateConfig(fdr=True), n_questions=60) > min_runs()
+    base, cand = _broken_pair(5)
+    ss = group(base + cand)
+    # 5 runs: 3 broken of 60 have p = 0.004, which misses the Benjamini-Hochberg cut-off of 3/60 * 0.05
+    r5 = compare(ss["base"], ss["cand"], GateConfig(fdr=True))
+    assert r5.verdict == "INCONCLUSIVE" and len(r5.noisy_drops) == 3
+    base, cand = _broken_pair(10)
+    ss = group(base + cand)
+    r10 = compare(ss["base"], ss["cand"], GateConfig(fdr=True))
+    assert {c.question_id for c in r10.regressions} == {"q0", "q1", "q2"}
