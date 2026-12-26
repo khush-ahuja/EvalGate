@@ -27,7 +27,7 @@ EXIT = {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 3}
 def _load(paths: list[str]):
     records = [r for p in paths for r in load_jsonl(p)]
     if not records:
-        raise SystemExit("no results found in " + ", ".join(paths))
+        raise ValueError("no results found in " + ", ".join(paths))
     return group(records)
 
 
@@ -35,7 +35,7 @@ def cmd_compare(a) -> int:
     systems = _load(a.results)
     for name in (a.baseline, a.candidate):
         if name not in systems:
-            raise SystemExit(f"system {name!r} not found; have: {', '.join(sorted(systems))}")
+            raise ValueError(f"system {name!r} not found; have: {', '.join(sorted(systems))}")
     cfg = GateConfig(min_drop=a.min_drop, allow_overall_drop=a.allow_drop,
                      alpha=None if a.plain else a.alpha, fdr=a.fdr, seed=a.seed)
     result = compare(systems[a.baseline], systems[a.candidate], cfg)
@@ -69,7 +69,7 @@ def cmd_power(a) -> int:
                   f"the smallest gap detectable with {a.power:.0%} power is about {d:.1%}.")
     else:
         if a.diff is None:
-            raise SystemExit("give --diff (to get questions needed) or --questions (to get the detectable gap)")
+            raise ValueError("give --diff (to get questions needed) or --questions (to get the detectable gap)")
         n = stats.questions_needed(a.diff, a.discordant, power=a.power)
         print(f"To detect a {a.diff:.1%} gap when {a.discordant:.0%} of questions get different verdicts, "
               f"you need about {n} questions ({a.power:.0%} power, alpha 0.05).")
@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     try:
         return a.fn(a)
-    except ValueError as e:
+    except (ValueError, OSError) as e:  # never exit 1 here: that code means "regression found"
         print(f"error: {e}", file=sys.stderr)
         return 2
 
