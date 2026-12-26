@@ -1,0 +1,50 @@
+name: EvalGate
+description: Fail a pull request when an LLM change breaks specific eval questions beyond run-to-run noise
+branding:
+  icon: check-circle
+  color: blue
+inputs:
+  results:
+    description: Result files, space-separated; globs are allowed (JSONL, one line per system, run and question)
+    required: true
+  baseline:
+    description: System name of the current version
+    required: true
+  candidate:
+    description: System name of the changed version
+    required: true
+  on-inconclusive:
+    description: "What to do when there are too few runs to tell: fail or warn"
+    default: fail
+  args:
+    description: Extra options for `evalgate compare`, e.g. --fdr
+    default: ""
+outputs:
+  verdict:
+    description: PASS, FAIL, INCONCLUSIVE or ERROR
+    value: ${{ steps.gate.outputs.verdict }}
+  report:
+    description: Path of the markdown report
+    value: ${{ steps.gate.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: pip install --quiet "$ACTION_PATH"
+    - id: gate
+      shell: bash
+      # inputs arrive as environment variables, never pasted into the script, so a branch or system
+      # name can't run commands
+      env:
+        RESULTS: ${{ inputs.results }}
+        BASELINE: ${{ inputs.baseline }}
+        CANDIDATE: ${{ inputs.candidate }}
+        ON_INCONCLUSIVE: ${{ inputs.on-inconclusive }}
+        ARGS: ${{ inputs.args }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/scripts/action.sh"

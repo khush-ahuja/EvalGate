@@ -97,6 +97,8 @@ Overall accuracy shows no significant change (the CI includes zero, p = 0.75), s
 pip install git+https://github.com/khush-ahuja/EvalGate
 ```
 
+Install from GitHub, not with `pip install evalgate`: the `evalgate` package on PyPI is a different project by a different author.
+
 **1. Record results**, one JSON line per system, run and question:
 
 ```json
@@ -136,12 +138,21 @@ evalgate power --questions 200 --discordant 0.10 # smallest gap 200 questions ca
 
 ### In CI
 
+As a GitHub Action, which also puts the report in the job summary:
+
 ```yaml
+- uses: actions/checkout@v5
 - run: python run_eval.py --runs 5 --out results/candidate.jsonl   # your eval script
-- run: evalgate compare results/baseline.jsonl results/candidate.jsonl --baseline main --candidate candidate --md report.md
+- uses: khush-ahuja/EvalGate@v0.3.0
+  with:
+    results: results/baseline.jsonl results/candidate.jsonl
+    baseline: main
+    candidate: candidate
 ```
 
-The second step exits with 0 on PASS, 1 on FAIL and 3 on INCONCLUSIVE, so anything but a real pass blocks the merge. Post `report.md` as a PR comment if you like.
+The step fails on FAIL and on INCONCLUSIVE. Set `on-inconclusive: warn` to let a run with too few repeats through with a warning. `args` takes any option from the table below, and the `verdict` and `report` outputs are there for a follow-up step such as a PR comment.
+
+Anywhere else, use the exit code of `evalgate compare`: 0 PASS, 1 FAIL, 2 bad input, 3 INCONCLUSIVE.
 
 ## Options
 
@@ -165,7 +176,7 @@ The second step exits with 0 on PASS, 1 on FAIL and 3 on INCONCLUSIVE, so anythi
 
 ```bash
 pip install -e ".[dev]"
-pytest -q        # 34 offline tests
+pytest -q        # 43 offline tests
 ruff check .
 ```
 
