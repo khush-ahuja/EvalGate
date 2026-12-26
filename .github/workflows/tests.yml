@@ -7,14 +7,33 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -q
-      - name: Gate demo (identical systems must pass, broken one must fail)
-        run: |
-          evalgate compare examples/results/*.jsonl --baseline baseline --candidate same
-          ! evalgate compare examples/results/*.jsonl --baseline baseline --candidate regressed
+  action:
+    name: the GitHub Action, on the example data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - id: same
+        uses: ./
+        with:
+          results: examples/results/*.jsonl
+          baseline: baseline
+          candidate: same
+      - id: broken
+        uses: ./
+        continue-on-error: true
+        with:
+          results: examples/results/*.jsonl
+          baseline: baseline
+          candidate: regressed
+      - name: Identical systems must pass, the broken one must fail
+        env:
+          SAME: ${{ steps.same.outputs.verdict }}
+          BROKEN: ${{ steps.broken.outputs.verdict }} ${{ steps.broken.outcome }}
+        run: test "$SAME" = PASS && test "$BROKEN" = "FAIL failure"
