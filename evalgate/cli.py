@@ -5,7 +5,8 @@
     evalgate power --diff 0.04 --discordant 0.10
     evalgate power --questions 24 --discordant 0.10
 
-`compare` exits with status 1 when the gate fails, so it can block a CI job.
+`compare` exits with 0 on PASS, 1 on FAIL and 3 on INCONCLUSIVE (too few runs to flag a broken
+question), so a CI job is blocked unless the gate really passed. 2 means bad input.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from . import stats
 from .gate import GateConfig, compare
 from .report import html_report, markdown
 from .results import group, load_jsonl
+
+EXIT = {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 3}
 
 
 def _load(paths: list[str]):
@@ -34,7 +37,7 @@ def cmd_compare(a) -> int:
         if name not in systems:
             raise SystemExit(f"system {name!r} not found; have: {', '.join(sorted(systems))}")
     cfg = GateConfig(min_drop=a.min_drop, allow_overall_drop=a.allow_drop,
-                     alpha=None if a.plain else a.alpha, seed=a.seed)
+                     alpha=None if a.plain else a.alpha, fdr=a.fdr, seed=a.seed)
     result = compare(systems[a.baseline], systems[a.candidate], cfg)
     md = markdown(result)
     print(md)
@@ -43,7 +46,7 @@ def cmd_compare(a) -> int:
     if a.html:
         Path(a.html).write_text(html_report(result), encoding="utf-8")
         print(f"\nHTML report: {a.html}")
-    return 0 if result.passed else 1
+    return EXIT[result.verdict]
 
 
 def cmd_summary(a) -> int:
@@ -90,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="per-question significance for a drop to count (Fisher exact, default 0.05)")
     c.add_argument("--plain", action="store_true",
                    help="gate on every drop of --min-drop runs, with no significance test")
+    c.add_argument("--fdr", action="store_true",
+                   help="correct for testing many questions (Benjamini-Hochberg); use with 7+ runs")
     c.add_argument("--md", help="write the markdown report here")
     c.add_argument("--html", help="write the HTML report here")
     c.add_argument("--seed", type=int, default=0)

@@ -22,7 +22,13 @@ def _resolution(r: GateResult) -> str:
 
 
 def _verdict(r: GateResult) -> str:
-    return "PASS" if r.passed else "FAIL"
+    return r.verdict
+
+
+def _blind(r: GateResult) -> str:
+    return (f"Too few runs for the per-question gate: with {r.baseline_runs} baseline and {r.candidate_runs} candidate "
+            "run(s), even a question that went from always right to always wrong would not be flagged. "
+            "Run each question more times (5 or more is a good default) before trusting a pass.")
 
 
 def markdown(r: GateResult) -> str:
@@ -49,6 +55,8 @@ def markdown(r: GateResult) -> str:
         lines += ["| Category | Questions | Baseline | Candidate |", "|---|---|---|---|"]
         lines += [f"| {c} | {n} | {_pct(a)} | {_pct(b)} |" for c, (n, a, b) in r.by_category.items()]
         lines.append("")
+    if r.blind:
+        lines += [f"**Warning:** {_blind(r)}", ""]
     if r.reasons:
         lines += ["### Why it failed", *[f"- {x}" for x in r.reasons], ""]
     for title, items in (("Regressions", r.regressions),
@@ -69,6 +77,7 @@ h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:32px 0 8px}
 .meta{color:#6b6b6b;margin-bottom:24px}
 .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:13px;margin-left:8px}
 .pass{background:#e3f4e8;color:#17663a}.fail{background:#fbe5e3;color:#a1261b}
+.inconclusive{background:#fbf0d9;color:#7a5200}
 table{border-collapse:collapse;width:100%;margin:8px 0}
 th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #e6e6e3;font-variant-numeric:tabular-nums}
 th{font-weight:600;color:#555;font-size:13px}
@@ -116,6 +125,8 @@ def html_report(r: GateResult) -> str:
 
     reasons = ("<h2>Why it failed</h2><ul>" + "".join(f"<li>{e(x)}</li>" for x in r.reasons) + "</ul>"
                if r.reasons else "")
+    if r.blind:
+        reasons = f"<h2>Too few runs</h2><p>{e(_blind(r))}</p>" + reasons
     verdict = _verdict(r)
 
     return f"""<!DOCTYPE html>
