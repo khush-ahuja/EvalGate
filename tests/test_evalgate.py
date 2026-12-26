@@ -1,5 +1,9 @@
 import json
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -275,3 +279,58 @@ def test_fdr_needs_more_runs_and_flags_only_the_broken_questions():
     ss = group(base + cand)
     r10 = compare(ss["base"], ss["cand"], GateConfig(fdr=True))
     assert {c.question_id for c in r10.regressions} == {"q0", "q1", "q2"}
+
+
+# --- exit codes and the GitHub Action --------------------------------------
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "results"
+
+
+@pytest.mark.parametrize("argv", [
+    ["compare", str(EXAMPLES / "baseline.jsonl"), "--baseline", "baseline", "--candidate", "typo"],
+    ["compare", "no/such/file.jsonl", "--baseline", "a", "--candidate", "b"],
+    ["power", "--discordant", "0.1"],
+])
+def test_bad_input_exits_2_not_1(argv, capsys):
+    assert main(argv) == 2  # 1 would tell CI that a regression was found
+    assert "error:" in capsys.readouterr().err
+
+
+def run_action(tmp_path, candidate, results=None, **env):
+    out, summary = tmp_path / "out", tmp_path / "summary"
+    out.touch(), summary.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    exe = bin_dir / "evalgate"
+    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m evalgate.cli "$@"\n')
+    exe.chmod(0o755)
+    root = Path(__file__).resolve().parent.parent
+    full = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONPATH": str(root),
+            "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_TEMP": str(tmp_path),
+            "RESULTS": results or f"{EXAMPLES}/*.jsonl", "BASELINE": "baseline", "CANDIDATE": candidate,
+            "ARGS": "", **env}
+    p = subprocess.run(["bash", str(root / "scripts" / "action.sh")], env=full, capture_output=True, text=True,
+                       cwd=tmp_path)
+    return p, out.read_text(), summary.read_text()
+
+
+@pytest.mark.parametrize("candidate, code, verdict", [
+    ("same", 0, "PASS"), ("regressed", 1, "FAIL"), ("typo", 2, "ERROR"),
+    ("$(touch pwned); `touch pwned`", 2, "ERROR"),
+])
+def test_action_sets_the_verdict_and_never_runs_its_inputs(tmp_path, candidate, code, verdict):
+    p, out, summary = run_action(tmp_path, candidate)
+    assert p.returncode == code and f"verdict={verdict}\n" in out
+    assert ("EvalGate:" in summary) == (verdict != "ERROR")
+    assert not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.parametrize("mode, code", [("fail", 3), ("warn", 0)])
+def test_action_can_warn_when_inconclusive(tmp_path, mode, code):
+    rows = [{"system": s, "run": r, "question_id": f"q{i}", "correct": True}
+            for s in ("baseline", "v2") for r in range(2) for i in range(5)]
+    f = tmp_path / "few.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows))
+    p, out, _ = run_action(tmp_path, "v2", results=str(f), ON_INCONCLUSIVE=mode)
+    assert p.returncode == code and "verdict=INCONCLUSIVE\n" in out
+    assert ("::warning" in p.stdout) == (mode == "warn")
