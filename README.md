@@ -36,6 +36,7 @@ To detect a 4.2% gap when 12% of questions get different verdicts, you need abou
 | **Regression gate** | A question regresses if it fails at least 2 more of N runs **and** the drop is beyond noise (one-sided Fisher exact test, p < 0.05). The gate also fails if overall accuracy is significantly lower. Exit code 1 for CI. |
 | **Refuses to guess** | If there are too few runs to flag even a question that went from always right to always wrong, the verdict is INCONCLUSIVE, not PASS |
 | **Explain** | `evalgate explain` says *why* questions regressed: failure signatures grouped across questions, where the regressions concentrate, which numeric fields moved, and a diff of a passing and a failing output |
+| **Audit** | `evalgate audit` writes one report a team can act on: findings and recommendations in plain sentences, eval-set health (always-failed and always-passed questions, flaky questions, smallest detectable gap) and the full comparison |
 | **Reports** | Markdown for CI logs or PR comments, plus a standalone HTML report |
 | **Runner** | Runs any system N times over a question set with your grader. Exceptions count as failures, so one timeout can't crash or skew a long run |
 
@@ -137,6 +138,24 @@ One signature covers 19 of 19 regressed questions (100%): likely one cause, not 
 
 Nineteen red questions become one line to fix. `explain` always exits 0: it is a diagnosis, and `compare` stays the gate.
 
+## A full audit: `evalgate audit`
+
+`audit` puts everything above into one report: findings and recommendations written as plain sentences, every system's accuracy with intervals and latency, the health of the eval set itself, and the comparison with `explain` when the records carry error text.
+
+The sample below is built from real results: [RerankBench](https://github.com/khush-ahuja/RerankBench)'s 6 retrieval systems on 1,000 SQuAD 2.0 questions, comparing dense retrieval with and without the bge-reranker-base reranker. Open [`examples/sample_audit.html`](examples/sample_audit.html) for the full report.
+
+```
+$ evalgate audit evalgate_at1.jsonl --baseline dense --candidate dense+bge --html audit.html
+## Findings
+- `dense+bge` scores 54.4% against 71.3% for `dense`: -16.9% (95% CI -20.3% to -13.5%), significantly worse.
+- The average hides churn: the candidate loses 259 question(s) and gains 90 (sign test p = 4.29e-20).
+- Losses concentrate in `Rhine` (21 of 41 lost, p = 0.00035), significant after correcting for 35 categories.
+- With fewer than 4 runs per question, no single question can be flagged as a regression; the overall paired test is the only check that can fire.
+- 46 question(s) (5%) are failed by every system on every run.
+```
+
+Questions that every system fails are often a label, grader or corpus problem rather than a model problem, which is why the audit lists them first in its recommendations.
+
 ## Quick start
 
 ```bash
@@ -171,6 +190,7 @@ write_jsonl(records, "results/my-rag.jsonl")
 ```bash
 evalgate summary results/*.jsonl
 evalgate explain results/*.jsonl --baseline main --candidate pr   # why it regressed
+evalgate audit results/*.jsonl --baseline main --candidate pr --html audit.html   # full report
 evalgate compare results/*.jsonl --baseline main --candidate my-branch --html report.html
 ```
 
