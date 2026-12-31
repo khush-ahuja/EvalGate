@@ -393,3 +393,49 @@ def test_explain_cli_exit_codes(tmp_path, capsys):
     assert main(["explain", str(p), "--baseline", "base", "--candidate", "cand"]) == 0
     assert "AssertionError" in capsys.readouterr().out
     assert main(["explain", str(p), "--baseline", "base", "--candidate", "nope"]) == 2
+
+
+# --- audit -------------------------------------------------------------------------------------------
+
+def test_audit_findings_and_health():
+    from evalgate.audit import audit, html_report, markdown
+    recs = []
+    for i in range(40):
+        q, cat = f"q{i}", "hard" if i < 10 else "easy"
+        for run in range(5):
+            recs.append(_rec("base", run, q, i >= 4, cat))  # q0-q3 failed by base always
+            broken = i < 10 and i >= 4  # candidate loses q4-q9, all in "hard"
+            recs.append(_rec("cand", run, q, i >= 4 and not broken, cat,
+                             error="ValueError: bad" if broken else ""))
+    a = audit(recs, "base", "cand", title="T")
+    assert a.health.always_fail == ["q0", "q1", "q2", "q3"]
+    assert a.comparison.lost == [f"q{i}" for i in range(4, 10)] and not a.comparison.gained
+    assert a.comparison.gate.verdict == "FAIL"
+    text = " ".join(a.findings)
+    assert "significantly worse" in text and "`hard`" in text and "ValueError: bad" in text
+    assert any("always-failed" in r for r in a.recommendations)
+    md, page = markdown(a), html_report(a)
+    assert "# T" in md and "<html" in page and "gate: FAIL" in page
+
+
+def test_audit_single_run_is_flagged_and_needs_both_systems():
+    from evalgate.audit import audit, markdown
+    recs = [_rec(s, 0, f"q{i}", (i % 3 != 0) if s == "a" else (i % 2 == 0)) for s in ("a", "b") for i in range(30)]
+    a = audit(recs, "a", "b")
+    assert any("fewer than 4 runs" in f for f in a.findings)
+    assert "– (1 run)" in markdown(a)
+    with pytest.raises(ValueError):
+        audit(recs, "a", None)
+
+
+def test_audit_cli_writes_html(tmp_path):
+    import json
+
+    from evalgate.cli import main
+    p, out = tmp_path / "r.jsonl", tmp_path / "audit.html"
+    rows = [{"system": s, "run": r, "question_id": f"q{i}", "correct": not (s == "cand" and i < 3)}
+            for s in ("base", "cand") for r in range(5) for i in range(12)]
+    p.write_text("".join(json.dumps(x) + "\n" for x in rows))
+    assert main(["audit", str(p), "--baseline", "base", "--candidate", "cand", "--html", str(out)]) == 0
+    assert "Findings" in out.read_text()
+    assert main(["audit", str(p), "--baseline", "base"]) == 2
