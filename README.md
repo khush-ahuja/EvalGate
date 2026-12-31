@@ -35,6 +35,7 @@ To detect a 4.2% gap when 12% of questions get different verdicts, you need abou
 | **Resolution / sample size** | The smallest gap your question set can detect, or how many questions you need for a given gap (McNemar power, Connor 1987) |
 | **Regression gate** | A question regresses if it fails at least 2 more of N runs **and** the drop is beyond noise (one-sided Fisher exact test, p < 0.05). The gate also fails if overall accuracy is significantly lower. Exit code 1 for CI. |
 | **Refuses to guess** | If there are too few runs to flag even a question that went from always right to always wrong, the verdict is INCONCLUSIVE, not PASS |
+| **Explain** | `evalgate explain` says *why* questions regressed: failure signatures grouped across questions, where the regressions concentrate, which numeric fields moved, and a diff of a passing and a failing output |
 | **Reports** | Markdown for CI logs or PR comments, plus a standalone HTML report |
 | **Runner** | Runs any system N times over a question set with your grader. Exceptions count as failures, so one timeout can't crash or skew a long run |
 
@@ -91,6 +92,51 @@ q03  5/5 -> 1/5
 
 Overall accuracy shows no significant change (the CI includes zero, p = 0.75), so an accuracy-only check would ship this. The per-question gate flags exactly the 3 broken questions and leaves the flaky one alone. The HTML version is in [`examples/report.html`](examples/report.html).
 
+## Why did it regress? `evalgate explain`
+
+The gate tells you *which* questions got worse. Practitioners asked for the next step: *why*. `evalgate explain` reads the same result files and uses whatever optional fields the records carry (`output`, `error`, `category`, and any numeric field such as tokens or latency):
+
+1. **Failure signatures.** Error messages are normalised (numbers, quoted values and paths removed) and counted across the regressed questions, with signatures that never appear in the baseline marked as new. One signature behind many questions usually means one cause.
+2. **Where it concentrates.** Regressed share per category, with a one-sided Fisher test against the other categories.
+3. **What else changed.** Numeric fields compared on the regressed questions, largest relative change first.
+4. **Examples.** For the most significant regressions, a passing baseline output and a failing candidate output as a diff.
+
+The demo reproduces a real bug found while building [HarnessBench](https://github.com/khush-ahuja/HarnessBench): after a self-review step, a model sometimes answered "The code is already correct." in prose, and the harness ran that prose as code. The data is simulated ([`examples/explain_demo.py`](examples/explain_demo.py), seeded, 80 questions × 5 runs):
+
+~~~text
+$ evalgate explain examples/results/explain_demo.jsonl --baseline base --candidate review --examples 1
+## Why `review` regressed against `base`
+
+19 of 80 questions regressed beyond run-to-run noise (gate verdict FAIL).
+
+### Failure signatures
+
+| Signature | Regressed questions | Failing runs | New in candidate |
+|---|---|---|---|
+| `SyntaxError: invalid syntax` | 19 | 85 | yes |
+| `TypeError: unsupported operand type(s) for +: '…' and '…'` | 2 | 2 | no |
+
+One signature covers 19 of 19 regressed questions (100%): likely one cause, not 19 separate ones.
+
+[...category and numeric-field tables...]
+
+### Examples (1 most significant)
+
+**q04** (strings): passed 5/5 in base, 0/5 in review (p = 0.00397)
+- signature: `SyntaxError: invalid syntax`
+
+```diff
+--- base (pass)
++++ review (fail)
+@@ -1,2 +1 @@
+-def solve_4(x):
+-    return transform(x)
++The code is already correct.
+```
+~~~
+
+Nineteen red questions become one line to fix. `explain` always exits 0: it is a diagnosis, and `compare` stays the gate.
+
 ## Quick start
 
 ```bash
@@ -124,6 +170,7 @@ write_jsonl(records, "results/my-rag.jsonl")
 
 ```bash
 evalgate summary results/*.jsonl
+evalgate explain results/*.jsonl --baseline main --candidate pr   # why it regressed
 evalgate compare results/*.jsonl --baseline main --candidate my-branch --html report.html
 ```
 
