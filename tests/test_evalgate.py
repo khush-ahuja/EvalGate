@@ -334,3 +334,62 @@ def test_action_can_warn_when_inconclusive(tmp_path, mode, code):
     p, out, _ = run_action(tmp_path, "v2", results=str(f), ON_INCONCLUSIVE=mode)
     assert p.returncode == code and "verdict=INCONCLUSIVE\n" in out
     assert ("::warning" in p.stdout) == (mode == "warn")
+
+
+# --- explain -----------------------------------------------------------------------------------------
+
+def _rec(system, run, q, correct, cat=None, **extra):
+    from evalgate.results import Record
+    return Record.from_dict({"system": system, "run": run, "question_id": q, "correct": correct,
+                             **({"category": cat} if cat else {}), **extra})
+
+
+def test_signature_normalises_numbers_paths_and_quotes():
+    from evalgate.explain import signature
+    a = signature('  File "/tmp/a1/sol.py", line 3\nSyntaxError: invalid syntax')
+    b = signature('  File "/tmp/zz9/sol.py", line 17\nSyntaxError: invalid syntax')
+    assert a == b == "SyntaxError: invalid syntax"
+    assert signature("KeyError: 'user_42'") == signature("KeyError: 'id'") == "KeyError: '…'"
+    assert signature("expected 3 got 4") == "expected N got N"
+    assert signature("") is None and signature(None) is None
+
+
+def test_explain_finds_one_cause_behind_many_regressions():
+    from evalgate.explain import explain, markdown
+    recs = []
+    for i in range(12):
+        q, cat = f"q{i}", "a" if i < 6 else "b"
+        for run in range(5):
+            recs.append(_rec("base", run, q, True, cat, output="def f(): return 1", tokens=100))
+            broken = i < 5  # only category a breaks
+            recs.append(_rec("cand", run, q, not broken, cat,
+                             output="Looks right." if broken else "def f(): return 1",
+                             error=f"line {run}\nSyntaxError: invalid syntax" if broken else "", tokens=300))
+    e = explain(recs, "base", "cand")
+    assert len(e.regressions) == 5
+    top = e.signatures[0]
+    assert top.text == "SyntaxError: invalid syntax" and top.questions == 5 and not top.in_baseline
+    assert e.categories[0].category == "a" and e.categories[0].p_value < 0.05
+    assert e.shifts[0].name == "tokens" and abs(e.shifts[0].ratio - 3.0) < 1e-9
+    md = markdown(e)
+    assert "likely one cause" in md and "+Looks right." in md
+
+
+def test_explain_without_regressions_says_so():
+    from evalgate.explain import explain, markdown
+    recs = [_rec(s, r, f"q{i}", True) for s in ("base", "cand") for r in range(5) for i in range(4)]
+    assert "Nothing to explain" in markdown(explain(recs, "base", "cand"))
+
+
+def test_explain_cli_exit_codes(tmp_path, capsys):
+    import json
+
+    from evalgate.cli import main
+    p = tmp_path / "r.jsonl"
+    rows = [{"system": s, "run": r, "question_id": f"q{i}", "correct": not (s == "cand" and i == 0),
+             "error": "AssertionError" if (s == "cand" and i == 0) else ""}
+            for s in ("base", "cand") for r in range(5) for i in range(4)]
+    p.write_text("".join(json.dumps(x) + "\n" for x in rows))
+    assert main(["explain", str(p), "--baseline", "base", "--candidate", "cand"]) == 0
+    assert "AssertionError" in capsys.readouterr().out
+    assert main(["explain", str(p), "--baseline", "base", "--candidate", "nope"]) == 2
