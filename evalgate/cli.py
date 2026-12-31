@@ -3,6 +3,7 @@
     evalgate compare results/*.jsonl --baseline plain-rag --candidate docpilot --html report.html
     evalgate summary results/*.jsonl
     evalgate explain results/*.jsonl --baseline plain-rag --candidate docpilot
+    evalgate audit results/*.jsonl --baseline plain-rag --candidate docpilot --html audit.html
     evalgate power --diff 0.04 --discordant 0.10
     evalgate power --questions 24 --discordant 0.10
 
@@ -17,6 +18,7 @@ import math
 import sys
 from pathlib import Path
 
+from . import audit as audit_mod
 from . import explain as explain_mod
 from . import stats
 from .gate import GateConfig, compare
@@ -62,6 +64,22 @@ def cmd_explain(a) -> int:
     if a.md:
         Path(a.md).write_text(md, encoding="utf-8")
     return 0  # a diagnosis, not a gate: run `compare` for the exit code
+
+
+def cmd_audit(a) -> int:
+    records = [r for p in a.results for r in load_jsonl(p)]
+    if not records:
+        raise ValueError("no results found in " + ", ".join(a.results))
+    cfg = GateConfig(min_drop=a.min_drop, alpha=a.alpha, seed=a.seed)
+    au = audit_mod.audit(records, a.baseline, a.candidate, title=a.title, cfg=cfg, seed=a.seed)
+    md = audit_mod.markdown(au)
+    print(md)
+    if a.md:
+        Path(a.md).write_text(md, encoding="utf-8")
+    if a.html:
+        Path(a.html).write_text(audit_mod.html_report(au), encoding="utf-8")
+        print(f"HTML report: {a.html}")
+    return 0
 
 
 def cmd_summary(a) -> int:
@@ -126,6 +144,18 @@ def main(argv: list[str] | None = None) -> int:
     x.add_argument("--md", help="write the markdown here")
     x.add_argument("--seed", type=int, default=0)
     x.set_defaults(fn=cmd_explain)
+
+    u = sub.add_parser("audit", help="a full eval audit: findings, recommendations, eval-set health, comparison")
+    u.add_argument("results", nargs="+", help="JSONL result files")
+    u.add_argument("--baseline")
+    u.add_argument("--candidate")
+    u.add_argument("--title", default="LLM eval audit")
+    u.add_argument("--min-drop", type=int, default=2)
+    u.add_argument("--alpha", type=float, default=0.05)
+    u.add_argument("--md", help="write the markdown here")
+    u.add_argument("--html", help="write the HTML report here")
+    u.add_argument("--seed", type=int, default=0)
+    u.set_defaults(fn=cmd_audit)
 
     s = sub.add_parser("summary", help="accuracy, confidence interval and flip rate per system")
     s.add_argument("results", nargs="+")
