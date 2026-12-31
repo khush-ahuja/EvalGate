@@ -2,6 +2,7 @@
 
     evalgate compare results/*.jsonl --baseline plain-rag --candidate docpilot --html report.html
     evalgate summary results/*.jsonl
+    evalgate explain results/*.jsonl --baseline plain-rag --candidate docpilot
     evalgate power --diff 0.04 --discordant 0.10
     evalgate power --questions 24 --discordant 0.10
 
@@ -16,6 +17,7 @@ import math
 import sys
 from pathlib import Path
 
+from . import explain as explain_mod
 from . import stats
 from .gate import GateConfig, compare
 from .report import html_report, markdown
@@ -47,6 +49,19 @@ def cmd_compare(a) -> int:
         Path(a.html).write_text(html_report(result), encoding="utf-8")
         print(f"\nHTML report: {a.html}")
     return EXIT[result.verdict]
+
+
+def cmd_explain(a) -> int:
+    records = [r for p in a.results for r in load_jsonl(p)]
+    if not records:
+        raise ValueError("no results found in " + ", ".join(a.results))
+    cfg = GateConfig(min_drop=a.min_drop, alpha=None if a.plain else a.alpha, seed=a.seed)
+    e = explain_mod.explain(records, a.baseline, a.candidate, cfg)
+    md = explain_mod.markdown(e, max_questions=a.examples)
+    print(md)
+    if a.md:
+        Path(a.md).write_text(md, encoding="utf-8")
+    return 0  # a diagnosis, not a gate: run `compare` for the exit code
 
 
 def cmd_summary(a) -> int:
@@ -99,6 +114,18 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--html", help="write the HTML report here")
     c.add_argument("--seed", type=int, default=0)
     c.set_defaults(fn=cmd_compare)
+
+    x = sub.add_parser("explain", help="why the candidate regressed: failure signatures, categories, diffs")
+    x.add_argument("results", nargs="+", help="JSONL result files")
+    x.add_argument("--baseline", required=True)
+    x.add_argument("--candidate", required=True)
+    x.add_argument("--min-drop", type=int, default=2)
+    x.add_argument("--alpha", type=float, default=0.05)
+    x.add_argument("--plain", action="store_true")
+    x.add_argument("--examples", type=int, default=5, help="regressed questions to show in full (default 5)")
+    x.add_argument("--md", help="write the markdown here")
+    x.add_argument("--seed", type=int, default=0)
+    x.set_defaults(fn=cmd_explain)
 
     s = sub.add_parser("summary", help="accuracy, confidence interval and flip rate per system")
     s.add_argument("results", nargs="+")
