@@ -9,4 +9,4 @@ __all__ = [
     "GateConfig", "GateResult", "Record", "SystemResults", "can_flag_regression", "compare",
     "detectable_diff", "group", "load_jsonl", "min_runs", "questions_needed", "run_suite", "write_jsonl",
 ]
-__version__ = "0.5.0"
+__version__ = "0.6.0"

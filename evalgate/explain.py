@@ -7,8 +7,11 @@ using whatever optional fields the records carry:
      "output": "The code is already correct.", "error": "SyntaxError: invalid syntax",
      "completion_tokens": 41}
 
-It reports three things:
+It reports four things:
 
+0. What changed: fields that describe the setup (prompt version, model, temperature, dataset, commit)
+   compared between the two systems, and test data (expected answers, inputs) that differ between
+   them on the same question. A changed expected answer is not a model regression.
 1. Failure signatures: error messages normalised (numbers, quoted values and paths removed) and
    counted across the regressed questions, with the ones that never appear in the baseline marked
    as new. One signature covering many questions usually means one cause, not many bugs.
@@ -17,8 +20,9 @@ It reports three things:
 3. What else changed: numeric fields (tokens, latency, tool calls, ...) compared between the two
    systems on the regressed questions, largest relative change first.
 
-Then, per regressed question, one passing baseline output next to one failing candidate output.
-Only the standard library is used.
+Then, per regressed question, every run of both systems (pass or fail, signature, output), and a
+diff of a passing baseline output against the candidate's most typical failure, so one unlucky run
+is not mistaken for the cause. Only the standard library is used.
 """
 
 from __future__ import annotations
@@ -34,7 +38,11 @@ from .results import Record, group
 
 OUTPUT_KEYS = ("output", "answer", "response", "completion", "prediction", "code")
 ERROR_KEYS = ("error", "failure", "assertion", "message", "stderr", "reason")
-NOT_METRICS = {"run", "seed"}
+CONFIG_KEYS = ("prompt_version", "prompt_id", "prompt_hash", "system_prompt", "model", "model_version",
+               "provider", "temperature", "top_p", "max_tokens", "dataset", "dataset_version", "data_version",
+               "harness", "config", "commit", "git_sha")
+DATA_KEYS = ("expected", "reference", "label", "target", "gold", "input", "question", "prompt")
+NOT_METRICS = {"run", "seed", *CONFIG_KEYS}
 
 _NUM = re.compile(r"(?<![A-Za-z_])-?\d+(?:\.\d+)?(?:e-?\d+)?")
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -97,12 +105,41 @@ class MetricShift:
 
 
 @dataclass
+class RunView:
+    run: int
+    correct: bool
+    signature: str | None
+    output: str | None
+
+
+@dataclass
+class ConfigChange:
+    name: str
+    baseline: list[str]  # distinct values, sorted
+    candidate: list[str]
+
+    @property
+    def changed(self) -> bool:
+        return self.baseline != self.candidate
+
+
+@dataclass
+class DataChange:
+    name: str
+    questions: int  # shared questions where the field differs between the two systems
+    examples: list[str] = field(default_factory=list)
+
+
+@dataclass
 class QuestionExplanation:
     change: QuestionChange
     signature: str | None
     baseline_output: str | None
     candidate_output: str | None
     diff: list[str] = field(default_factory=list)
+    baseline_runs: list[RunView] = field(default_factory=list)
+    candidate_runs: list[RunView] = field(default_factory=list)
+    typical_runs: int = 0  # failing candidate runs that share the signature of the output shown
 
 
 @dataclass
@@ -117,6 +154,12 @@ class Explanation:
     shifts: list[MetricShift]
     has_outputs: bool
     has_errors: bool
+    config: list[ConfigChange] = field(default_factory=list)
+    data_changes: list[DataChange] = field(default_factory=list)
+
+    @property
+    def config_changes(self) -> list[ConfigChange]:
+        return [c for c in self.config if c.changed]
 
 
 def explain(records: list[Record], baseline: str, candidate: str, cfg: GateConfig | None = None,
@@ -149,15 +192,26 @@ def explain(records: list[Record], baseline: str, candidate: str, cfg: GateConfi
         for s, n in sigs.items():
             sig_q[s].add(q)
             sig_runs[s] += n
+        top = sigs.most_common(1)[0][0] if sigs else None
         good = next((r for r in base if r.correct), None)
-        bad = failing[0] if failing else None
+        # show the most typical failure, not whichever failing run came first
+        bad = next((r for r in failing if signature(_first(r.extra, ERROR_KEYS)) == top), None) if top else None
+        if bad is None and failing:
+            outs = Counter(_first(r.extra, OUTPUT_KEYS) for r in failing)
+            common = outs.most_common(1)[0][0]
+            bad = next(r for r in failing if _first(r.extra, OUTPUT_KEYS) == common)
+        typical = sigs[top] if top else (outs.most_common(1)[0][1] if failing else 0)
         b_out = _first(good.extra, OUTPUT_KEYS) if good else None
         c_out = _first(bad.extra, OUTPUT_KEYS) if bad else None
         diff = []
         if b_out is not None and c_out is not None:
             diff = list(difflib.unified_diff(b_out.splitlines(), c_out.splitlines(), f"{baseline} (pass)",
-                                             f"{candidate} (fail)", lineterm="", n=1))[:diff_lines]
-        questions.append(QuestionExplanation(change, sigs.most_common(1)[0][0] if sigs else None, b_out, c_out, diff))
+                                             f"{candidate} (typical fail)", lineterm="", n=1))[:diff_lines]
+
+        def view(rs: list[Record]) -> list[RunView]:
+            return [RunView(r.run, r.correct, None if r.correct else signature(_first(r.extra, ERROR_KEYS)),
+                            _first(r.extra, OUTPUT_KEYS)) for r in rs]
+        questions.append(QuestionExplanation(change, top, b_out, c_out, diff, view(base), view(cand), typical))
 
     signatures = sorted((Signature(s, len(qs), sig_runs[s], s in base_sigs) for s, qs in sig_q.items()),
                         key=lambda x: (-x.questions, -x.runs, x.text))
@@ -196,8 +250,27 @@ def explain(records: list[Record], baseline: str, candidate: str, cfg: GateConfi
                 shifts.append(MetricShift(k, sum(b) / len(b), sum(c) / len(c)))
         shifts.sort(key=lambda m: -abs(_log_ratio(m.ratio)))
 
+    config = []
+    for k in CONFIG_KEYS:
+        vals = {name: sorted({str(r.extra[k]) for (s_, _), rs in by.items() if s_ == name for r in rs
+                              if r.extra.get(k) not in (None, "")}) for name in (baseline, candidate)}
+        if vals[baseline] or vals[candidate]:
+            config.append(ConfigChange(k, vals[baseline], vals[candidate]))
+
+    data_changes = []
+    shared = stats.shared_questions(systems[baseline], systems[candidate])
+    for k in DATA_KEYS:
+        diff_q = []
+        for q in shared:
+            b = {str(r.extra[k]) for r in by[(baseline, q)] if r.extra.get(k) not in (None, "")}
+            c = {str(r.extra[k]) for r in by[(candidate, q)] if r.extra.get(k) not in (None, "")}
+            if b and c and b != c:
+                diff_q.append(q)
+        if diff_q:
+            data_changes.append(DataChange(k, len(diff_q), sorted(diff_q)[:5]))
+
     return Explanation(baseline, candidate, result.verdict, result.n_questions, questions, signatures,
-                       categories, shifts, has_outputs, has_errors)
+                       categories, shifts, has_outputs, has_errors, config, data_changes)
 
 
 def _log_ratio(x: float) -> float:
@@ -205,6 +278,19 @@ def _log_ratio(x: float) -> float:
     if x in (0, float("inf")):
         return 50.0
     return math.log(x)
+
+
+def _vals(v: list[str]) -> str:
+    return ", ".join(f"`{_clip(x, 60)}`" for x in v) if v else "(not recorded)"
+
+
+def _cell(r: RunView | None) -> str:
+    if r is None:
+        return "–"
+    if r.correct:
+        return "pass"
+    text = r.signature or (_clip(r.output, 50) if r.output else "")
+    return "fail" + (f": `{text.replace('|', '/')}`" if text else "")
 
 
 def _clip(s: str | None, n: int = 300) -> str:
@@ -222,6 +308,26 @@ def markdown(e: Explanation, max_questions: int = 5) -> str:
         return "\n".join(out)
     out += [f"{len(e.regressions)} of {e.n_questions} questions regressed beyond run-to-run noise "
             f"(gate verdict {e.verdict}).", ""]
+
+    out += ["### What changed", ""]
+    if e.config_changes or e.data_changes:
+        if e.config_changes:
+            out += ["| Setting | Baseline | Candidate |", "|---|---|---|"]
+            for c in e.config_changes:
+                out.append(f"| {c.name} | {_vals(c.baseline)} | {_vals(c.candidate)} |")
+        same = [c.name for c in e.config if not c.changed]
+        if same:
+            out += ["", "Unchanged: " + ", ".join(same) + "."]
+        for d in e.data_changes:
+            out += ["", f"**Test data changed:** `{d.name}` differs between the two systems on {d.questions} "
+                    f"question(s) (e.g. {', '.join(d.examples)}). Those are not like-for-like; check them "
+                    "before blaming the model."]
+    elif e.config:
+        out.append("No setting differs between the two systems (" + ", ".join(c.name for c in e.config) + ").")
+    else:
+        out.append("No setup fields in the records. Add `prompt_version`, `model` (or `temperature`, `dataset`, "
+                   "`commit`) to each record to see what changed.")
+    out.append("")
 
     out += ["### Failure signatures", ""]
     if e.signatures:
@@ -263,7 +369,14 @@ def markdown(e: Explanation, max_questions: int = 5) -> str:
                    f": passed {c.baseline_pass}/{c.baseline_runs} in {e.baseline}, "
                    f"{c.candidate_pass}/{c.candidate_runs} in {e.candidate} (p = {c.p_value:.3g})")
         if q.signature:
-            out.append(f"- signature: `{q.signature}`")
+            n_fail = sum(not r.correct for r in q.candidate_runs)
+            out.append(f"- signature: `{q.signature}` ({q.typical_runs} of {n_fail} failing runs)")
+        if q.baseline_runs or q.candidate_runs:
+            out += ["", f"| Run | {e.baseline} | {e.candidate} |", "|---|---|---|"]
+            bmap = {r.run: r for r in q.baseline_runs}
+            cmap = {r.run: r for r in q.candidate_runs}
+            for run in sorted(set(bmap) | set(cmap)):
+                out.append(f"| {run} | {_cell(bmap.get(run))} | {_cell(cmap.get(run))} |")
         if q.diff:
             out += ["", "```diff", *q.diff, "```"]
         elif e.has_outputs:
