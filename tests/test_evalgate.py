@@ -395,6 +395,53 @@ def test_explain_cli_exit_codes(tmp_path, capsys):
     assert main(["explain", str(p), "--baseline", "base", "--candidate", "nope"]) == 2
 
 
+def test_explain_shows_what_changed_first():
+    from evalgate.explain import explain, markdown
+    recs = []
+    for i in range(8):
+        for run in range(5):
+            broken = i < 4
+            recs.append(_rec("base", run, f"q{i}", True, model="m-1", prompt_version="v3", temperature=0.7,
+                             expected="A"))
+            recs.append(_rec("cand", run, f"q{i}", not broken, model="m-1", prompt_version="v4",
+                             temperature=0.7, expected="B" if i == 0 else "A"))
+    e = explain(recs, "base", "cand")
+    assert [c.name for c in e.config_changes] == ["prompt_version"]
+    assert e.data_changes[0].name == "expected" and e.data_changes[0].questions == 1
+    assert all(m.name != "temperature" for m in e.shifts)  # a setting, not a metric
+    md = markdown(e)
+    assert md.index("### What changed") < md.index("### Failure signatures")
+    assert "| prompt_version | `v3` | `v4` |" in md and "Unchanged: model, temperature." in md
+    assert "Test data changed" in md and "q0" in md
+
+
+def test_explain_shows_every_run_and_the_typical_failure():
+    from evalgate.explain import explain, markdown
+    recs = []
+    for i in range(6):
+        for run in range(5):
+            recs.append(_rec("base", run, f"q{i}", True, output="good"))
+            if i < 4:  # run 0 is an unlucky timeout; runs 1-4 share the real cause
+                err, out = ("TimeoutError", "slow") if run == 0 else ("KeyError: 'x'", "bad")
+                recs.append(_rec("cand", run, f"q{i}", False, output=out, error=err))
+            else:
+                recs.append(_rec("cand", run, f"q{i}", True, output="good"))
+    e = explain(recs, "base", "cand")
+    q = e.regressions[0]
+    assert len(q.baseline_runs) == 5 and len(q.candidate_runs) == 5
+    assert q.signature == "KeyError: '…'" and q.typical_runs == 4 and q.candidate_output == "bad"
+    md = markdown(e)
+    assert "(4 of 5 failing runs)" in md
+    assert "| 0 | pass | fail: `TimeoutError` |" in md and "| 1 | pass | fail: `KeyError: '…'` |" in md
+
+
+def test_explain_without_setup_fields_says_how_to_add_them():
+    from evalgate.explain import explain, markdown
+    recs = [_rec(s, r, f"q{i}", not (s == "cand" and i < 3)) for s in ("base", "cand") for r in range(5)
+            for i in range(6)]
+    assert "Add `prompt_version`, `model`" in markdown(explain(recs, "base", "cand"))
+
+
 # --- audit -------------------------------------------------------------------------------------------
 
 def test_audit_findings_and_health():
