@@ -35,7 +35,7 @@ To detect a 4.2% gap when 12% of questions get different verdicts, you need abou
 | **Resolution / sample size** | The smallest gap your question set can detect, or how many questions you need for a given gap (McNemar power, Connor 1987) |
 | **Regression gate** | A question regresses if it fails at least 2 more of N runs **and** the drop is beyond noise (one-sided Fisher exact test, p < 0.05). The gate also fails if overall accuracy is significantly lower. Exit code 1 for CI. |
 | **Refuses to guess** | If there are too few runs to flag even a question that went from always right to always wrong, the verdict is INCONCLUSIVE, not PASS |
-| **Explain** | `evalgate explain` says *why* questions regressed: failure signatures grouped across questions, where the regressions concentrate, which numeric fields moved, and a diff of a passing and a failing output |
+| **Explain** | `evalgate explain` says *why* questions regressed: which settings and test data changed, failure signatures grouped across questions, where the regressions concentrate, which numeric fields moved, and every run of each regressed question with a diff of a passing and a typical failing output |
 | **Audit** | `evalgate audit` writes one report a team can act on: findings and recommendations in plain sentences, eval-set health (always-failed and always-passed questions, flaky questions, smallest detectable gap) and the full comparison |
 | **Reports** | Markdown for CI logs or PR comments, plus a standalone HTML report |
 | **Runner** | Runs any system N times over a question set with your grader. Exceptions count as failures, so one timeout can't crash or skew a long run |
@@ -95,12 +95,13 @@ Overall accuracy shows no significant change (the CI includes zero, p = 0.75), s
 
 ## Why did it regress? `evalgate explain`
 
-The gate tells you *which* questions got worse. Practitioners asked for the next step: *why*. `evalgate explain` reads the same result files and uses whatever optional fields the records carry (`output`, `error`, `category`, and any numeric field such as tokens or latency):
+The gate tells you *which* questions got worse. Practitioners asked for the next step: *why*. A QA engineer put it this way: look at what changed first, then read the bad output next to a good one, across all runs, because one bad output can be the unlucky one. `evalgate explain` follows that order, using whatever optional fields the records carry:
 
-1. **Failure signatures.** Error messages are normalised (numbers, quoted values and paths removed) and counted across the regressed questions, with signatures that never appear in the baseline marked as new. One signature behind many questions usually means one cause.
-2. **Where it concentrates.** Regressed share per category, with a one-sided Fisher test against the other categories.
-3. **What else changed.** Numeric fields compared on the regressed questions, largest relative change first.
-4. **Examples.** For the most significant regressions, a passing baseline output and a failing candidate output as a diff.
+1. **What changed.** Setup fields (`prompt_version`, `model`, `temperature`, `dataset`, `commit`, ...) compared between the two systems, and test data (`expected`, `input`, ...) that differs on the same question. A changed expected answer is not a model regression.
+2. **Failure signatures.** Error messages are normalised (numbers, quoted values and paths removed) and counted across the regressed questions, with signatures that never appear in the baseline marked as new. One signature behind many questions usually means one cause.
+3. **Where it concentrates.** Regressed share per category, with a one-sided Fisher test against the other categories.
+4. **What else moved.** Numeric fields (tokens, latency, ...) compared on the regressed questions, largest relative change first.
+5. **Examples.** For the most significant regressions, every run of both systems, and a diff of a passing baseline output against the candidate's *most typical* failure, not whichever run failed first.
 
 The demo reproduces a real bug found while building [HarnessBench](https://github.com/khush-ahuja/HarnessBench): after a self-review step, a model sometimes answered "The code is already correct." in prose, and the harness ran that prose as code. The data is simulated ([`examples/explain_demo.py`](examples/explain_demo.py), seeded, 80 questions × 5 runs):
 
@@ -109,6 +110,14 @@ $ evalgate explain examples/results/explain_demo.jsonl --baseline base --candida
 ## Why `review` regressed against `base`
 
 19 of 80 questions regressed beyond run-to-run noise (gate verdict FAIL).
+
+### What changed
+
+| Setting | Baseline | Candidate |
+|---|---|---|
+| prompt_version | `solve-v3` | `solve-v3+review` |
+
+Unchanged: model.
 
 ### Failure signatures
 
@@ -124,11 +133,19 @@ One signature covers 19 of 19 regressed questions (100%): likely one cause, not 
 ### Examples (1 most significant)
 
 **q04** (strings): passed 5/5 in base, 0/5 in review (p = 0.00397)
-- signature: `SyntaxError: invalid syntax`
+- signature: `SyntaxError: invalid syntax` (5 of 5 failing runs)
+
+| Run | base | review |
+|---|---|---|
+| 0 | pass | fail: `SyntaxError: invalid syntax` |
+| 1 | pass | fail: `SyntaxError: invalid syntax` |
+| 2 | pass | fail: `SyntaxError: invalid syntax` |
+| 3 | pass | fail: `SyntaxError: invalid syntax` |
+| 4 | pass | fail: `SyntaxError: invalid syntax` |
 
 ```diff
 --- base (pass)
-+++ review (fail)
++++ review (typical fail)
 @@ -1,2 +1 @@
 -def solve_4(x):
 -    return transform(x)
@@ -136,7 +153,7 @@ One signature covers 19 of 19 regressed questions (100%): likely one cause, not 
 ```
 ~~~
 
-Nineteen red questions become one line to fix. `explain` always exits 0: it is a diagnosis, and `compare` stays the gate.
+Nineteen red questions become one line to fix, and the only setting that changed points straight at it. `explain` always exits 0: it is a diagnosis, and `compare` stays the gate.
 
 ## A full audit: `evalgate audit`
 
@@ -243,7 +260,7 @@ Anywhere else, use the exit code of `evalgate compare`: 0 PASS, 1 FAIL, 2 bad in
 
 ```bash
 pip install -e ".[dev]"
-pytest -q        # 43 offline tests
+pytest -q        # 53 offline tests
 ruff check .
 ```
 
